@@ -22,6 +22,27 @@ Wiring diagram:
 Code:
 Written for CircuitPython 10.0.3.
 
+## 🎮 How to Play
+
+Colored blocks fall down the LED strip. Shoot each block with a shot of the same color before a block reaches the bottom.
+
+- **Red, green, blue button:** fire a shot in that color.
+- **Mix colors:** press two or three buttons at the same time (within 60 ms):
+
+| Buttons | Color |
+|---------|-------|
+| Red + Green | Yellow |
+| Red + Blue | Magenta |
+| Green + Blue | Cyan |
+| Red + Green + Blue | White |
+
+- Mixed-color blocks appear from **level 3**, white blocks from **level 6**. They score 2× (mixed) or 3× (white) points.
+- Hitting a block clears the whole chain of touching blocks with that color.
+- A wrong color costs a life and speeds the blocks up.
+- Clearing a chain of 3 or more (or clearing the whole strip) unlocks a power-up: **Slow Time**, **Mono Color** or **Rocket**.
+
+The timing and difficulty values (`COMBO_WINDOW_MS`, `MIX_START_LEVEL`, `MIX_CHANCE`, start speed, lives …) are at the top of `code.py`.
+
 # Installation & Flash Guide (CircuitPython – RP2040 Zero)
 
 This project runs on any **RP2040 Zero** compatible board (e.g., Waveshare RP2040-Zero, Maker Pi RP2040, Xiao RP2040, etc.) using **CircuitPython**. This guide shows how to install CircuitPython and deploy `code.py` from this repository.

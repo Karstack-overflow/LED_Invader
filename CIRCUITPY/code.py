@@ -94,10 +94,23 @@ BRIGHTNESS = 0.4
 
 # Farben (R, G, B)
 COLORS = [
-    (255, 0, 0),   # 0 = Rot
-    (0, 255, 0),   # 1 = Grün
-    (0, 0, 255),   # 2 = Blau
+    (255, 0, 0),      # 0 = Rot
+    (0, 255, 0),      # 1 = Grün
+    (0, 0, 255),      # 2 = Blau
+    (255, 200, 0),    # 3 = Gelb    (Rot + Grün)
+    (255, 0, 255),    # 4 = Magenta (Rot + Blau)
+    (0, 255, 255),    # 5 = Cyan    (Grün + Blau)
+    (170, 170, 170),  # 6 = Weiß    (alle drei, gedimmt wegen Stromverbrauch)
 ]
+
+# Farbmischung: jede Taste ist ein Bit, die Kombination ergibt die Farbe
+BTN_BITS = (1, 2, 4)  # Rot, Grün, Blau
+MASK_TO_COLOR = {1: 0, 2: 1, 4: 2, 3: 3, 5: 4, 6: 5, 7: 6}
+COLOR_PARTS = (1, 1, 1, 2, 2, 2, 3)  # aus wie vielen Grundfarben eine Farbe besteht
+
+MIX_START_LEVEL = 3       # ab diesem Level kommen Mischfarben (Gelb, Magenta, Cyan)
+WHITE_START_LEVEL = 6     # ab diesem Level kommt Weiß
+MIX_CHANCE = 0.25         # Anteil der Mischfarben-Blöcke, sobald freigeschaltet
 
 # Zeiten in Millisekunden
 START_STEP_MS = 1500      # Starttempo der Blöcke
@@ -107,6 +120,7 @@ MISS_SPEEDUP_MS = 20      # schneller bei falscher Farbe
 SHOT_STEP_MS = 10         # Schussgeschwindigkeit (ms pro LED)
 FRAME_MS = 16             # LED-Streifen höchstens ~60x pro Sekunde neu zeichnen
 DEBOUNCE_MS = 30          # gegen Prellen der Arcade-Taster
+COMBO_WINDOW_MS = 60      # Zeitfenster, in dem Tasten als gleichzeitig gelten
 
 START_LIVES = 3
 SPAWN_CHANCE = 0.85       # Wahrscheinlichkeit für einen Block statt Lücke
@@ -137,6 +151,8 @@ buttons = [btn_red, btn_green, btn_blue]
 prev_button_state = [True, True, True]
 _boot = ticks_ms()
 last_button_change = [_boot, _boot, _boot]
+combo_mask = 0        # gesammelte Tasten im aktuellen Zeitfenster
+combo_until = None    # Ende des Zeitfensters (ticks_ms) oder None
 
 # ====== OLED INITIALISIEREN (SSD1306 128x64, CP 10-kompatibel) ======
 displayio.release_displays()
@@ -310,7 +326,12 @@ SFX_START = [
     (988, 80),    # B5
     (1046, 160),  # C6
 ]
-SFX_SHOT = [(1400, 30), (900, 40)]
+SFX_SHOTS = (
+    None,
+    [(1400, 30), (900, 40)],                 # Grundfarbe
+    [(1400, 25), (1100, 25), (900, 30)],     # Mischfarbe
+    [(1800, 25), (1400, 25), (1100, 25), (900, 30)],  # Weiß
+)
 SFX_HIT = [(1000, 60)]
 SFX_WRONG = [(250, 120)]
 SFX_LEVEL_UP = [(500, 40), (700, 40), (900, 40), (1200, 40)]
@@ -324,8 +345,8 @@ SFX_ROCKET = [
 def play_start_new_game():
     start_sfx(SFX_START)
 
-def play_shot():
-    start_sfx(SFX_SHOT)
+def play_shot(color_idx):
+    start_sfx(SFX_SHOTS[COLOR_PARTS[color_idx]])
 
 def play_hit():
     start_sfx(SFX_HIT)
@@ -411,7 +432,7 @@ def unlock_random_weapon():
     elif w == "mono":
         # 8 Sekunden Monofarben
         weapon_mono_until = ticks_add(now, 8000)
-        weapon_mono_color = random.randint(0, 2)
+        weapon_mono_color = random_block_color()
 
         # Alle existierenden Blöcke einfärben
         for i, val in enumerate(strip_state):
@@ -433,13 +454,22 @@ def unlock_random_weapon():
         log("Powerup: Rocket Charges:", weapon_rocket_charges)
 
 
+def random_block_color():
+    """Zufällige Blockfarbe passend zum aktuellen Level."""
+    if level >= MIX_START_LEVEL and random.random() < MIX_CHANCE:
+        if level >= WHITE_START_LEVEL:
+            return random.randint(3, 6)
+        return random.randint(3, 5)
+    return random.randint(0, 2)
+
+
 def spawn_top(now):
     """Neue Farbe oben spawnen oder Lücke."""
     if random.random() >= SPAWN_CHANCE:
         return None
     if mono_active(now):
         return weapon_mono_color
-    return random.randint(0, 2)
+    return random_block_color()
 
 
 def shift_down(now):
@@ -559,8 +589,8 @@ def update_shots_and_collisions():
                 show_effect("HIT!", 200)
                 play_hit()
 
-            # Punkte berechnen (abhängig vom Level)
-            points = cleared * level
+            # Punkte berechnen (abhängig vom Level, Mischfarben zählen mehr)
+            points = cleared * level * COLOR_PARTS[block]
             score += points
 
             # Fortschritt für Level (nur zerstörte Blöcke zählen)
@@ -578,7 +608,12 @@ def update_shots_and_collisions():
                 level += 1
                 step_ms = max(MIN_STEP_MS, step_ms - LEVEL_SPEEDUP_MS)
                 next_level_blocks += SPEEDUP_EVERY
-                show_effect("LEVEL UP!", 1000)
+                if level == MIX_START_LEVEL:
+                    show_effect("NEW: MIX COLORS", 1500)
+                elif level == WHITE_START_LEVEL:
+                    show_effect("NEW: WHITE", 1500)
+                else:
+                    show_effect("LEVEL UP!", 1000)
                 play_level_up()
                 log("LEVEL UP! Level:", level, "Step:", step_ms)
         else:
@@ -640,8 +675,11 @@ def reset_game_state():
     global last_step, last_shot_step, needs_redraw
     global blocks_cleared_total, next_level_blocks
     global weapon_slow_until, weapon_mono_until, weapon_mono_color, weapon_rocket_charges
+    global combo_mask, combo_until
 
     now = ticks_ms()
+    combo_mask = 0
+    combo_until = None
     strip_state = [None] * NUM_LEDS
     shots = []
     score = 0
@@ -750,7 +788,6 @@ while True:
             continue
 
     # Button-Handling (Flankenerkennung mit Entprellung)
-    pressed_index = None
     for idx, btn in enumerate(buttons):
         current = btn.value  # True = nicht gedrückt, False = gedrückt
         if current == prev_button_state[idx]:
@@ -758,19 +795,26 @@ while True:
         if ticks_diff(now, last_button_change[idx]) < DEBOUNCE_MS:
             continue  # Prellen ignorieren
         last_button_change[idx] = now
-        if not current:
-            pressed_index = idx
         prev_button_state[idx] = current
+        if not current:
+            # Erste Taste öffnet das Zeitfenster für Kombinationen
+            if combo_until is None:
+                combo_until = ticks_add(now, COMBO_WINDOW_MS)
+            combo_mask |= BTN_BITS[idx]
 
-    if pressed_index is not None:
+    # Zeitfenster abgelaufen -> Schuss in der gemischten Farbe
+    if combo_until is not None and not timer_active(combo_until, now):
+        color_idx = MASK_TO_COLOR[combo_mask]
+        combo_mask = 0
+        combo_until = None
+
         if game_state in ("START", "GAME_OVER"):
             start_new_game()
         elif game_state == "RUNNING":
-            color_idx = pressed_index
             if mono_active(now):
                 color_idx = weapon_mono_color
             shots.append([color_idx, 0])
-            play_shot()
+            play_shot(color_idx)
             needs_redraw = True
 
     # === LED-Streifen: fester Bild-Takt, nur wenn sich etwas geändert hat ===
