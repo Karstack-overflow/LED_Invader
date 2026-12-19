@@ -56,7 +56,7 @@ This project runs on any **RP2040 Zero** compatible board (e.g., Waveshare RP204
 - Files from this repository (especially `code.py`)  
 - Hardware:
   - SSD1306 128×64 OLED (I2C)
-  - PAM8302 amplifier + speaker
+  - PAM8302 amplifier + speaker (audio input on GP15, optional mute: SD pin on GP14)
   - WS2812 / WS2812E LED strip (60 LEDs)
   - 3 arcade-style buttons (red/green/blue)
 
@@ -155,7 +155,9 @@ After reboot:
 | **OLED stays black** | Check I2C pins (most RP2040 Zero boards: GP4 SDA, GP5 SCL) |
 | **No LED output** | Confirm WS2812 data is on GP0 |
 | **Buttons do nothing** | Buttons go to GP10 (red), GP11 (green), GP12 (blue) and to GND |
-| **No sound** | Verify PAM8302 wiring to GP15 |
+| **No sound** | Verify PAM8302 wiring to GP15. If the SD pin is wired to a different GPIO, change `AMP_SD_PIN` in `code.py` |
+| **First note of a sound is cut off** | The amplifier needs a moment to wake up from mute. Raise `AMP_WAKE_MS` (e.g. 50–100) |
+| **Hiss or hum when idle** | Wire the PAM8302 SD pin to GP14: the game mutes the amplifier after 1.5 s without sound |
 | **Highscore not saved** | The highscore lives in the board's NVM (not on the CIRCUITPY drive), so it survives reflashing `code.py`. Erasing the flash (e.g. flash_nuke.uf2) resets it |
 
 ---

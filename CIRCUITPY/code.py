@@ -92,6 +92,11 @@ BTN_BLUE_PIN = board.GP12
 
 BRIGHTNESS = 0.4
 
+# Verstärker-Stummschaltung: PAM8302-Pin SD an diesen GPIO (None = nicht angeschlossen)
+AMP_SD_PIN = board.GP14
+AMP_IDLE_OFF_MS = 1500    # Verstärker aus, wenn so lange kein Sound lief
+AMP_WAKE_MS = 30          # Wartezeit nach dem Einschalten, bevor der erste Ton startet
+
 # Farben (R, G, B)
 COLORS = [
     (255, 0, 0),      # 0 = Rot
@@ -179,6 +184,13 @@ oled_root.append(effect_label)
 
 # ====== AUDIO INITIALISIEREN (PAM8302 an GP15) ======
 
+# Verstärker beim Booten stumm lassen (kein Knacken beim Start)
+amp_sd = None
+if AMP_SD_PIN is not None:
+    amp_sd = digitalio.DigitalInOut(AMP_SD_PIN)
+    amp_sd.direction = digitalio.Direction.OUTPUT
+    amp_sd.value = False  # Low = Shutdown
+
 # Pin kurz auf Low ziehen (optional gegen Einschalt-Rauschen)
 dummy = digitalio.DigitalInOut(board.GP15)
 dummy.direction = digitalio.Direction.OUTPUT
@@ -244,6 +256,10 @@ sfx_index = 0
 sfx_step_end = 0
 sfx_playing = False
 
+amp_on = False           # Verstärker eingeschaltet?
+amp_ready_at = _boot     # ab hier darf der erste Ton nach dem Aufwachen spielen
+last_sound_end = _boot   # Ende des letzten Sounds (für das Abschalten im Leerlauf)
+
 
 # =========================================
 #           HIGHSCORE PERSISTENZ (NVM)
@@ -290,13 +306,31 @@ def start_sfx(seq):
     current_sfx = seq
     sfx_index = 0
     sfx_playing = False  # wird beim nächsten sound_update gestartet
+    amp_wake(ticks_ms())
+
+def amp_wake(now):
+    """Verstärker einschalten (falls aus) und kurz einschwingen lassen."""
+    global amp_on, amp_ready_at
+    if amp_sd is None or amp_on:
+        return
+    amp_sd.value = True
+    amp_on = True
+    amp_ready_at = ticks_add(now, AMP_WAKE_MS)
 
 def sound_update(now):
     """Muss in der Hauptschleife aufgerufen werden – spielt SFX ab."""
     global current_sfx, sfx_index, sfx_step_end, sfx_playing
+    global amp_on, last_sound_end
 
     if current_sfx is None:
+        # Leerlauf: Verstärker nach einer Weile stumm schalten (kein Rauschen)
+        if amp_on and ticks_diff(now, last_sound_end) >= AMP_IDLE_OFF_MS:
+            amp_sd.value = False
+            amp_on = False
         return
+
+    if not sfx_playing and amp_on and ticks_diff(now, amp_ready_at) < 0:
+        return  # Verstärker wacht noch auf
 
     if sfx_playing:
         if ticks_diff(now, sfx_step_end) < 0:
@@ -307,6 +341,7 @@ def sound_update(now):
         synth.release_all()
         current_sfx = None
         sfx_playing = False
+        last_sound_end = now
         return
 
     freq, duration_ms = current_sfx[sfx_index]
