@@ -16,61 +16,67 @@ import synthio
 from array import array
 import microcontroller
 import struct
+import supervisor
+
+# =========================================
+#  Zeitbasis (Millisekunden, ohne Kommazahlen)
+# =========================================
+# time.monotonic() ist ein float und verliert in CircuitPython nach einigen
+# Stunden Laufzeit an Genauigkeit. supervisor.ticks_ms() zählt ganze
+# Millisekunden und läuft nach 2**29 ms über. Deshalb wird nie direkt
+# verglichen, sondern immer mit ticks_diff() gerechnet.
+
+_TICKS_PERIOD = 1 << 29
+_TICKS_MAX = _TICKS_PERIOD - 1
+_TICKS_HALF = _TICKS_PERIOD // 2
+
+ticks_ms = supervisor.ticks_ms
+
+def ticks_add(t, delta):
+    return (t + delta) % _TICKS_PERIOD
+
+def ticks_diff(a, b):
+    """a - b in ms, korrekt auch über den Überlauf hinweg."""
+    diff = (a - b) & _TICKS_MAX
+    return ((diff + _TICKS_HALF) & _TICKS_MAX) - _TICKS_HALF
+
+def timer_active(deadline, now):
+    """True, solange der Zeitpunkt 'deadline' (oder None) noch nicht erreicht ist."""
+    return deadline is not None and ticks_diff(deadline, now) > 0
+
 
 # =========================================
 #  Einfacher NeoPixel-Treiber (WS2812/WS2812E)
 # =========================================
 
 class SimpleNeoPixel:
-    def __init__(self, pin, n, brightness=1.0, auto_write=True):
+    def __init__(self, pin, n, brightness=1.0):
         self.pin = digitalio.DigitalInOut(pin)
         self.pin.direction = digitalio.Direction.OUTPUT
 
         self.n = n
-        self.auto_write = auto_write
         self.brightness = brightness
-        self._buf = bytearray(n * 3)  # GRB
+        self.buf = bytearray(n * 3)  # GRB
 
-    def _encode_color(self, color):
+    def encode(self, color):
+        """(R, G, B) -> (G, R, B) mit Helligkeit, einmalig vorberechnen."""
         r, g, b = color
-        r = int(r * self.brightness)
-        g = int(g * self.brightness)
-        b = int(b * self.brightness)
-        # WS2812 = GRB
-        return g, r, b
-
-    def __setitem__(self, index, color):
-        if isinstance(index, slice):
-            start, stop, step = index.indices(self.n)
-            for i in range(start, stop, step):
-                self._set_pixel(i, color)
-        else:
-            self._set_pixel(index, color)
-
-        if self.auto_write:
-            self.show()
-
-    def _set_pixel(self, i, color):
-        if not (0 <= i < self.n):
-            return
-        g, r, b = self._encode_color(color)
-        base = i * 3
-        self._buf[base] = g
-        self._buf[base + 1] = r
-        self._buf[base + 2] = b
+        return (
+            int(g * self.brightness),
+            int(r * self.brightness),
+            int(b * self.brightness),
+        )
 
     def fill(self, color):
-        g, r, b = self._encode_color(color)
-        for i in range(self.n):
-            base = i * 3
-            self._buf[base] = g
-            self._buf[base + 1] = r
-            self._buf[base + 2] = b
-        if self.auto_write:
-            self.show()
+        g, r, b = self.encode(color)
+        buf = self.buf
+        for base in range(0, self.n * 3, 3):
+            buf[base] = g
+            buf[base + 1] = r
+            buf[base + 2] = b
 
     def show(self):
-        neopixel_write.neopixel_write(self.pin, self._buf)
+        neopixel_write.neopixel_write(self.pin, self.buf)
 
 
 # =========================================
@@ -93,11 +99,32 @@ COLORS = [
     (0, 0, 255),   # 2 = Blau
 ]
 
+# Zeiten in Millisekunden
+START_STEP_MS = 1500      # Starttempo der Blöcke
+MIN_STEP_MS = 50          # schnellstes Tempo
+LEVEL_SPEEDUP_MS = 100    # schneller pro Level
+MISS_SPEEDUP_MS = 20      # schneller bei falscher Farbe
+SHOT_STEP_MS = 10         # Schussgeschwindigkeit (ms pro LED)
+FRAME_MS = 16             # LED-Streifen höchstens ~60x pro Sekunde neu zeichnen
+DEBOUNCE_MS = 30          # gegen Prellen der Arcade-Taster
+
+START_LIVES = 3
+SPAWN_CHANCE = 0.85       # Wahrscheinlichkeit für einen Block statt Lücke
+SPEEDUP_EVERY = 10        # alle 10 zerstörten Blöcke ein Level-Up
+
+DEBUG = False             # True = Spielereignisse über USB-Seriell ausgeben
+
+def log(*args):
+    if DEBUG:
+        print(*args)
+
+
 # =========================================
 #           HARDWARE INITIALISIEREN
 # =========================================
 
-pixels = SimpleNeoPixel(PIXEL_PIN, NUM_LEDS, brightness=BRIGHTNESS, auto_write=False)
+pixels = SimpleNeoPixel(PIXEL_PIN, NUM_LEDS, brightness=BRIGHTNESS)
+COLOR_GRB = [pixels.encode(c) for c in COLORS]
 
 btn_red = digitalio.DigitalInOut(BTN_RED_PIN)
 btn_red.switch_to_input(pull=digitalio.Pull.UP)
@@ -108,8 +135,8 @@ btn_blue.switch_to_input(pull=digitalio.Pull.UP)
 
 buttons = [btn_red, btn_green, btn_blue]
 prev_button_state = [True, True, True]
-last_button_change = [0.0, 0.0, 0.0]
-DEBOUNCE_TIME = 0.03   # Sekunden, gegen Prellen der Arcade-Taster
+_boot = ticks_ms()
+last_button_change = [_boot, _boot, _boot]
 
 # ====== OLED INITIALISIEREN (SSD1306 128x64, CP 10-kompatibel) ======
 displayio.release_displays()
@@ -143,7 +170,19 @@ dummy.value = False
 dummy.deinit()
 
 audio = audiopwmio.PWMAudioOut(board.GP15)
-synth = synthio.Synthesizer(sample_rate=22050)
+
+# Kurze Hüllkurve: Töne setzen weich ein und aus, statt zu knacksen
+SFX_ENVELOPE = synthio.Envelope(
+    attack_time=0.002,
+    decay_time=0.0,
+    release_time=0.01,
+    attack_level=1.0,
+    sustain_level=1.0,
+)
+synth = synthio.Synthesizer(sample_rate=22050, envelope=SFX_ENVELOPE)
+
+# Synthesizer läuft dauerhaft; Töne werden nur noch an- und ausgeschaltet
+audio.play(synth)
 
 # Eigene 16-bit Square-Wave für synthio
 SQUARE_WAVE = array('h', [-30000, 30000])
@@ -153,42 +192,40 @@ SQUARE_WAVE = array('h', [-30000, 30000])
 # =========================================
 
 strip_state = [None] * NUM_LEDS    # fallende Blöcke
-shots = []                         # (color_index, position)
+shots = []                         # [color_index, position]
 
 score = 0
 last_score = 0
 highscore = 0
 level = 1
-lives = 3
+lives = START_LIVES
 
-# Waffen / Powerups
-weapon_slow_until = 0.0        # „Slow Time“
-weapon_mono_until = 0.0        # „Mono Color“
+# Waffen / Powerups (Zeitpunkte in ticks_ms oder None = inaktiv)
+weapon_slow_until = None       # „Slow Time“
+weapon_mono_until = None       # „Mono Color“
 weapon_mono_color = None
 weapon_rocket_charges = 0      # Anzahl „Durchschuss“-Raketen
 
 # Level-Fortschritt basiert auf zerstörten Blöcken, nicht auf Score
 blocks_cleared_total = 0
-speedup_every = 10          # alle 10 zerstörten Blöcke ein Level-Up
-next_level_blocks = speedup_every
+next_level_blocks = SPEEDUP_EVERY
 
 game_state = "START"   # "START", "RUNNING", "GAME_OVER"
 
-step_time = 1.5
-min_step_time = 0.05
-last_step = time.monotonic()
-
-shot_step_time = 0.01   # Schussgeschwindigkeit
-last_shot_step = time.monotonic()
+step_ms = START_STEP_MS
+last_step = _boot
+last_shot_step = _boot
+last_frame = _boot
+needs_redraw = True
 
 # Effekttexte
 effect_text = None
-effect_timer = 0.0
+effect_until = None
 
 # Sound-State (non-blocking SFX-Engine)
-current_sfx = None       # Liste von (freq, duration)
+current_sfx = None       # Liste von (freq, dauer_ms)
 sfx_index = 0
-sfx_step_end = 0.0
+sfx_step_end = 0
 sfx_playing = False
 
 
@@ -216,19 +253,27 @@ def save_highscore():
 #           SOUND-EFFEKTE (SID-Style, non-blocking)
 # =========================================
 
-def stop_notes():
+_note_cache = {}
+
+def start_tone(freq):
+    """Spielt einen Ton (freq > 0) oder Stille (freq == 0)."""
     synth.release_all()
+    if freq > 0:
+        note = _note_cache.get(freq)
+        if note is None:
+            note = synthio.Note(frequency=freq, waveform=SQUARE_WAVE)
+            _note_cache[freq] = note
+        synth.press(note)
 
 def start_sfx(seq):
     """
-    seq = Liste von (freq, duration) in Sekunden.
+    seq = Liste von (freq, dauer_ms).
     Startet eine neue SFX-Sequenz, überschreibt ggf. laufende.
     """
-    global current_sfx, sfx_index, sfx_step_end, sfx_playing
+    global current_sfx, sfx_index, sfx_playing
     current_sfx = seq
     sfx_index = 0
-    sfx_step_end = 0.0
-    sfx_playing = False  # wird beim ersten update gestartet
+    sfx_playing = False  # wird beim nächsten sound_update gestartet
 
 def sound_update(now):
     """Muss in der Hauptschleife aufgerufen werden – spielt SFX ab."""
@@ -237,168 +282,108 @@ def sound_update(now):
     if current_sfx is None:
         return
 
-    # Noch nichts gestartet? -> ersten Ton starten
-    if not sfx_playing:
-        freq, duration = current_sfx[sfx_index]
-        stop_notes()
-
-        if freq > 0:
-            # normaler Ton
-            note = synthio.Note(frequency=freq, waveform=SQUARE_WAVE)
-            synth.press(note)
-            audio.play(synth)
-        else:
-            # Pause: kein Ton, Audio aus
-            try:
-                audio.stop()
-            except Exception:
-                pass
-
-        sfx_step_end = now + duration
-        sfx_playing = True
-        return    
-
-    # Ton läuft – fertig?
-    if now >= sfx_step_end:
-        stop_notes()
-        try:
-            audio.stop()
-        except Exception:
-            pass
+    if sfx_playing:
+        if ticks_diff(now, sfx_step_end) < 0:
+            return  # aktueller Ton läuft noch
         sfx_index += 1
 
-        # Sequence zu Ende?
-        if sfx_index >= len(current_sfx):
-            current_sfx = None
-            sfx_playing = False
-            return
+    if sfx_index >= len(current_sfx):
+        synth.release_all()
+        current_sfx = None
+        sfx_playing = False
+        return
 
-        # nächsten Ton starten
-        freq, duration = current_sfx[sfx_index]
+    freq, duration_ms = current_sfx[sfx_index]
+    start_tone(freq)
+    sfx_step_end = ticks_add(now, duration_ms)
+    sfx_playing = True
 
-        if freq > 0:
-            note = synthio.Note(frequency=freq, waveform=SQUARE_WAVE)
-            synth.press(note)
-            audio.play(synth)
-        else:
-            stop_notes()
-            try:
-                audio.stop()
-            except Exception:
-                pass
 
-        sfx_step_end = now + duration
-        sfx_playing = True
+# Sequenzen: (Frequenz in Hz, Dauer in ms), 0 Hz = Pause
 
+SFX_START = [
+    (523, 80),    # C5
+    (659, 80),    # E5
+    (784, 120),   # G5
+    (0,   40),    # Pause
+    (784, 80),    # G5
+    (988, 80),    # B5
+    (1046, 160),  # C6
+]
+SFX_SHOT = [(1400, 30), (900, 40)]
+SFX_HIT = [(1000, 60)]
+SFX_WRONG = [(250, 120)]
+SFX_LEVEL_UP = [(500, 40), (700, 40), (900, 40), (1200, 40)]
+SFX_GAME_OVER = [(600, 120), (450, 120), (320, 120), (220, 120)]
+SFX_WEAPON = [(800, 60), (1100, 60), (1500, 100)]
+SFX_ROCKET = [
+    (400, 40), (600, 40), (900, 60), (1200, 80),
+    (0, 40), (1200, 80), (0, 40), (1200, 80),
+]
 
 def play_start_new_game():
-    # kleines „Arcade-Start“-Jingle, eigen komponiert
-    start_sfx([
-        (523, 0.08),   # C5
-        (659, 0.08),   # E5
-        (784, 0.12),   # G5
-        (0,   0.04),   # Pause
-        (784, 0.08),   # G5
-        (988, 0.08),   # B5
-        (1046, 0.16),  # C6
-    ])
+    start_sfx(SFX_START)
 
 def play_shot():
-    # kurzer Doppel-Pew
-    start_sfx([
-        (1400, 0.03),
-        (900,  0.04),
-    ])
+    start_sfx(SFX_SHOT)
 
 def play_hit():
-    # knackiger Treffer-Ping
-    start_sfx([
-        (1000, 0.06),
-    ])
+    start_sfx(SFX_HIT)
 
 def play_wrong():
-    # tiefer Fehlerton
-    start_sfx([
-        (250, 0.12),
-    ])
+    start_sfx(SFX_WRONG)
 
 def play_level_up():
-    # kleines Arpeggio
-    start_sfx([
-        (500, 0.04),
-        (700, 0.04),
-        (900, 0.04),
-        (1200, 0.04),
-    ])
+    start_sfx(SFX_LEVEL_UP)
 
 def play_game_over():
-    # absteigender „Verloren“-Ton
-    start_sfx([
-        (600, 0.12),
-        (450, 0.12),
-        (320, 0.12),
-        (220, 0.12),
-    ])
+    start_sfx(SFX_GAME_OVER)
 
 def play_weapon_unlock():
-    # kurzer „Powerup“-Chime
-    start_sfx([
-        (800, 0.06),
-        (1100, 0.06),
-        (1500, 0.10),
-    ])
+    start_sfx(SFX_WEAPON)
 
 def play_rocket():
-    # eigener Effekt für Rakete
-    start_sfx([
-        (400, 0.04),
-        (600, 0.04),
-        (900, 0.06),
-        (1200, 0.08),
-        (0,   0.04),   # Pause
-        (1200, 0.08),
-        (0,   0.04),   # Pause
-        (1200, 0.08),
-    ])
+    start_sfx(SFX_ROCKET)
 
 
 # =========================================
 #           DISPLAY-HILFSFUNKTIONEN
 # =========================================
 
-def update_display():
-    global hud_label, effect_label, game_state, score, level, lives, highscore, last_score, effect_text
+def set_label_text(lbl, text):
+    """Label nur neu rendern, wenn sich der Text wirklich geändert hat."""
+    if lbl.text != text:
+        lbl.text = text
 
+def update_display():
     # HUD-Text aktualisieren
     if game_state == "START":
-        hud_label.text = "Press any button\nto start\n\nHi: {}".format(highscore)
-
+        hud = "Press any button\nto start\n\nHi: {}".format(highscore)
     elif game_state == "RUNNING":
-        hud_label.text = "Score: {}\nLevel: {}\nLives: {}\nHi: {}".format(
+        hud = "Score: {}\nLevel: {}\nLives: {}\nHi: {}".format(
             score, level, lives, highscore
         )
-
-    elif game_state == "GAME_OVER":
-        hud_label.text = "GAME OVER\nScore: {}\nHi: {}\n\nPress any".format(
+    else:  # GAME_OVER
+        hud = "GAME OVER\nScore: {}\nHi: {}\n\nPress any".format(
             last_score, highscore
         )
+    set_label_text(hud_label, hud)
 
     # Effekttext (Overlay)
     if effect_text:
         char_width = 6
         text_width = len(effect_text) * char_width
         effect_label.x = max(0, (OLED_WIDTH - text_width) // 2)
-        effect_label.y = 32
-        effect_label.text = effect_text
+        set_label_text(effect_label, effect_text)
     else:
-        effect_label.text = ""
+        set_label_text(effect_label, "")
 
 
-def show_effect(msg, duration=1.0):
+def show_effect(msg, duration_ms=1000):
     """Zeigt einen kurzzeitigen Effekttext über dem HUD."""
-    global effect_text, effect_timer
+    global effect_text, effect_until
     effect_text = msg
-    effect_timer = time.monotonic() + duration
+    effect_until = ticks_add(ticks_ms(), duration_ms)
     update_display()
 
 
@@ -406,22 +391,26 @@ def show_effect(msg, duration=1.0):
 #           SPIEL-HILFSFUNKTIONEN
 # =========================================
 
+def mono_active(now):
+    return weapon_mono_color is not None and timer_active(weapon_mono_until, now)
+
+
 def unlock_random_weapon():
     global weapon_slow_until, weapon_mono_until, weapon_mono_color, weapon_rocket_charges
 
     w = random.choice(("slow", "mono", "rocket"))
-    now = time.monotonic()
+    now = ticks_ms()
 
     if w == "slow":
-        # z.B. 5 Sekunden Slow Motion
-        weapon_slow_until = now + 5.0
-        show_effect("SLOW TIME!", 1.0)
+        # 5 Sekunden Slow Motion
+        weapon_slow_until = ticks_add(now, 5000)
+        show_effect("SLOW TIME!", 1000)
         play_weapon_unlock()
-        print("Powerup: Slow Time aktiv bis", weapon_slow_until)
+        log("Powerup: Slow Time")
 
     elif w == "mono":
         # 8 Sekunden Monofarben
-        weapon_mono_until = now + 8.0
+        weapon_mono_until = ticks_add(now, 8000)
         weapon_mono_color = random.randint(0, 2)
 
         # Alle existierenden Blöcke einfärben
@@ -430,43 +419,46 @@ def unlock_random_weapon():
                 strip_state[i] = weapon_mono_color
 
         # Bereits abgefeuerte Schüsse anpassen
-        for i, (color_idx, pos) in enumerate(shots):
-            shots[i] = (weapon_mono_color, pos)
+        for shot in shots:
+            shot[0] = weapon_mono_color
 
-        show_effect("MONO COLOR!", 1.0)
+        show_effect("MONO COLOR!", 1000)
         play_weapon_unlock()
-        print("Powerup: Mono Color", weapon_mono_color, "bis", weapon_mono_until)
+        log("Powerup: Mono Color", weapon_mono_color)
 
     elif w == "rocket":
         weapon_rocket_charges += 1
-        show_effect("ROCKET +1", 1.0)
+        show_effect("ROCKET +1", 1000)
         play_weapon_unlock()
-        print("Powerup: Rocket Charges:", weapon_rocket_charges)
+        log("Powerup: Rocket Charges:", weapon_rocket_charges)
 
 
-def spawn_top():
+def spawn_top(now):
     """Neue Farbe oben spawnen oder Lücke."""
-    now = time.monotonic()
-    if now < weapon_mono_until and weapon_mono_color is not None:
-        # Mono-Color aktiv
-        if random.random() < 0.85:
-            return weapon_mono_color
-        else:
-            return None
-
-    # normaler Modus
-    if random.random() < 0.85:
-        return random.randint(0, 2)
-    else:
+    if random.random() >= SPAWN_CHANCE:
         return None
+    if mono_active(now):
+        return weapon_mono_color
+    return random.randint(0, 2)
 
 
-def shift_down():
+def shift_down(now):
     """Alle Blöcke einen Schritt nach unten schieben."""
-    global strip_state
     for i in range(NUM_LEDS - 1):
         strip_state[i] = strip_state[i + 1]
-    strip_state[NUM_LEDS - 1] = spawn_top()
+    strip_state[NUM_LEDS - 1] = spawn_top(now)
+
+
+def find_chain(index):
+    """Grenzen (start, end) der gleichfarbigen Kette um 'index'."""
+    color = strip_state[index]
+    start = index
+    while start > 0 and strip_state[start - 1] == color:
+        start -= 1
+    end = index
+    while end < NUM_LEDS - 1 and strip_state[end + 1] == color:
+        end += 1
+    return start, end
 
 
 def clear_chain_at(index):
@@ -474,24 +466,10 @@ def clear_chain_at(index):
     Löscht die zusammenhängende Kette gleicher Farbe um 'index' herum
     und komprimiert nach unten.
     """
-    global strip_state
-    if index is None:
-        return 0
     if strip_state[index] is None:
         return 0
 
-    color = strip_state[index]
-
-    # nach unten ausdehnen
-    start = index
-    while start > 0 and strip_state[start - 1] == color:
-        start -= 1
-
-    # nach oben ausdehnen
-    end = index
-    while end < NUM_LEDS - 1 and strip_state[end + 1] == color:
-        end += 1
-
+    start, end = find_chain(index)
     length = end - start + 1
 
     # alles darüber nach unten schieben
@@ -512,22 +490,10 @@ def clear_chain_rocket(index):
     - plus alle Blöcke darüber
     - komprimiert danach das Feld nach unten
     """
-    global strip_state
-    if index is None:
-        return 0
     if strip_state[index] is None:
         return 0
 
-    color = strip_state[index]
-
-    # Kette wie bei clear_chain_at bestimmen
-    start = index
-    while start > 0 and strip_state[start - 1] == color:
-        start -= 1
-
-    end = index
-    while end < NUM_LEDS - 1 and strip_state[end + 1] == color:
-        end += 1
+    start, _ = find_chain(index)
 
     # Rakete: alles ab 'start' nach oben wegblasen
     cleared = 0
@@ -536,7 +502,7 @@ def clear_chain_rocket(index):
             strip_state[i] = None
             cleared += 1
 
-    # jetzt alles nach unten komprimieren
+    # jetzt alles nach unten komprimieren (Lücken verschwinden)
     write = 0
     for i in range(NUM_LEDS):
         if strip_state[i] is not None:
@@ -554,192 +520,184 @@ def update_shots_and_collisions():
     - Richtige Farbe: Kette weg + Score + evtl. Speedup.
     - Falsche Farbe: Leben runter + evtl. Game Over.
     """
-    global shots, score, lives, step_time, level, game_state
+    global score, lives, step_ms, level
     global blocks_cleared_total, next_level_blocks
-    global weapon_rocket_charges
+    global weapon_rocket_charges, needs_redraw
 
-    if game_state != "RUNNING":
+    if game_state != "RUNNING" or not shots:
         return
 
-    new_shots = []
-    for (color_idx, pos) in shots:
-        pos += 1  # Schuss nach oben
+    needs_redraw = True
+    i = 0
+    while i < len(shots):
+        shot = shots[i]
+        shot[1] += 1  # Schuss nach oben
+        color_idx, pos = shot
 
         if pos >= NUM_LEDS:
-            continue  # vom Strip geflogen
+            shots.pop(i)  # vom Strip geflogen
+            continue
 
         block = strip_state[pos]
-        if block is not None:
-            # Kollision mit Block
-            if block == color_idx:
-                # Treffer
-                # Prüfen, ob Rakete verfügbar
-                rocket_used = weapon_rocket_charges > 0
-                if rocket_used:
-                    cleared = clear_chain_rocket(pos)
-                    weapon_rocket_charges -= 1
-                    show_effect("ROCKET!", 0.5)
-                    play_rocket()
-                    print("Rakete gezündet! Chargen übrig:", weapon_rocket_charges)
-                else:
-                    cleared = clear_chain_at(pos)
-
-                # Punkte berechnen (abhängig vom Level)
-                points = cleared * level
-                score += points
-
-                # Fortschritt für Level (nur zerstörte Blöcke zählen)
-                blocks_cleared_total += cleared
-
-                if not rocket_used:
-                    # nur normalen Hit-Sound zeigen, wenn nicht gerade der Rocket-SFX aktiv war
-                    show_effect("HIT!", 0.2)
-                    play_hit()
-
-                print(
-                    "Treffer! Kette:", cleared,
-                    "Level:", level,
-                    "Punkte +", points,
-                    "Score:", score,
-                    "Blocks total:", blocks_cleared_total
-                )
-
-                # Waffen-Freischaltung:
-                # - ab 3er-Kette
-                # - oder wenn das Feld komplett leer ist (Perfect Clear)
-                if cleared >= 3 or all(v is None for v in strip_state):
-                    unlock_random_weapon()
-
-                # Levelaufstieg + Speedup, basierend auf zerstörten Blöcken
-                if blocks_cleared_total >= next_level_blocks and step_time > min_step_time:
-                    level += 1
-                    step_time = max(min_step_time, step_time - 0.1)
-                    next_level_blocks += speedup_every
-                    show_effect("LEVEL UP!", 1.0)
-                    play_level_up()
-                    print("LEVEL UP! Level:", level, "Neue Step-Time:", step_time,
-                          "nächster Level bei Blöcken:", next_level_blocks)
-            else:
-                # Falsche Farbe
-                lives -= 1
-                step_time = max(min_step_time, step_time - 0.02)
-                show_effect("MISS!", 0.3)
-                play_wrong()
-                print("Falsche Farbe! Leben:", lives, "Step-Time:", step_time)
-
-                if lives <= 0:
-                    game_over("Keine Leben mehr")
-                    return
-
-            update_display()
-            # Schuss verbraucht (egal ob Treffer oder Fail)
+        if block is None:
+            i += 1  # kein Block, Flug geht weiter
             continue
+
+        # Kollision mit Block – Schuss ist verbraucht
+        shots.pop(i)
+
+        if block == color_idx:
+            # Treffer – Rakete verfügbar?
+            rocket_used = weapon_rocket_charges > 0
+            if rocket_used:
+                cleared = clear_chain_rocket(pos)
+                weapon_rocket_charges -= 1
+                show_effect("ROCKET!", 500)
+                play_rocket()
+            else:
+                cleared = clear_chain_at(pos)
+                show_effect("HIT!", 200)
+                play_hit()
+
+            # Punkte berechnen (abhängig vom Level)
+            points = cleared * level
+            score += points
+
+            # Fortschritt für Level (nur zerstörte Blöcke zählen)
+            blocks_cleared_total += cleared
+            log("Treffer! Kette:", cleared, "Punkte +", points, "Score:", score)
+
+            # Waffen-Freischaltung:
+            # - ab 3er-Kette
+            # - oder wenn das Feld komplett leer ist (Perfect Clear)
+            if cleared >= 3 or all(v is None for v in strip_state):
+                unlock_random_weapon()
+
+            # Levelaufstieg + Speedup, basierend auf zerstörten Blöcken
+            if blocks_cleared_total >= next_level_blocks and step_ms > MIN_STEP_MS:
+                level += 1
+                step_ms = max(MIN_STEP_MS, step_ms - LEVEL_SPEEDUP_MS)
+                next_level_blocks += SPEEDUP_EVERY
+                show_effect("LEVEL UP!", 1000)
+                play_level_up()
+                log("LEVEL UP! Level:", level, "Step:", step_ms)
         else:
-            # kein Block, Flug geht weiter
-            new_shots.append((color_idx, pos))
+            # Falsche Farbe
+            lives -= 1
+            step_ms = max(MIN_STEP_MS, step_ms - MISS_SPEEDUP_MS)
+            show_effect("MISS!", 300)
+            play_wrong()
+            log("Falsche Farbe! Leben:", lives)
 
-    shots = new_shots
+            if lives <= 0:
+                game_over("Keine Leben mehr")
+                return
+
+        update_display()
 
 
-def draw_strip():
-    """Blöcke + Schüsse auf den LEDs zeichnen."""
-    for i, val in enumerate(strip_state):
+def render_strip():
+    """Blöcke + Schüsse in den LED-Puffer schreiben und ausgeben."""
+    buf = pixels.buf
+    base = 0
+    for val in strip_state:
         if val is None:
-            pixels[i] = (0, 0, 0)
+            buf[base] = 0
+            buf[base + 1] = 0
+            buf[base + 2] = 0
         else:
-            pixels[i] = COLORS[val]
+            g, r, b = COLOR_GRB[val]
+            buf[base] = g
+            buf[base + 1] = r
+            buf[base + 2] = b
+        base += 3
 
-    for (color_idx, pos) in shots:
+    for color_idx, pos in shots:
         if 0 <= pos < NUM_LEDS:
-            pixels[pos] = COLORS[color_idx]
+            g, r, b = COLOR_GRB[color_idx]
+            base = pos * 3
+            buf[base] = g
+            buf[base + 1] = r
+            buf[base + 2] = b
 
     pixels.show()
 
 
-def wait_with_sound(duration):
-    """Wartet 'duration' Sekunden, spielt dabei laufende SFX weiter ab."""
-    end = time.monotonic() + duration
+def wait_with_sound(duration_ms):
+    """Wartet 'duration_ms', spielt dabei laufende SFX weiter ab."""
+    end = ticks_add(ticks_ms(), duration_ms)
     while True:
-        now = time.monotonic()
-        if now >= end:
+        now = ticks_ms()
+        if ticks_diff(now, end) >= 0:
             break
         sound_update(now)
-        time.sleep(0.005)
+        time.sleep(0.002)
 
 
-def game_over(reason=""):
-    global strip_state, score, last_score, lives, step_time, last_step, shots, level, highscore, game_state
+def reset_game_state():
+    """Gemeinsamer Reset für neues Spiel und Game Over."""
+    global strip_state, shots, score, lives, level, step_ms
+    global last_step, last_shot_step, needs_redraw
     global blocks_cleared_total, next_level_blocks
     global weapon_slow_until, weapon_mono_until, weapon_mono_color, weapon_rocket_charges
 
-    print("GAME OVER!", reason, "Finaler Score:", score)
+    now = ticks_ms()
+    strip_state = [None] * NUM_LEDS
+    shots = []
+    score = 0
+    lives = START_LIVES
+    level = 1
+    blocks_cleared_total = 0
+    next_level_blocks = SPEEDUP_EVERY
+    step_ms = START_STEP_MS
+    last_step = now
+    last_shot_step = now
+    needs_redraw = True
+
+    weapon_slow_until = None
+    weapon_mono_until = None
+    weapon_mono_color = None
+    weapon_rocket_charges = 0
+
+
+def game_over(reason=""):
+    global last_score, highscore, game_state
+
+    log("GAME OVER!", reason, "Finaler Score:", score)
 
     last_score = score
     if score > highscore:
         highscore = score
         save_highscore()
-        show_effect("NEW HIGHSCORE!", 2.0)
+        show_effect("NEW HIGHSCORE!", 2000)
     else:
-        show_effect("GAME OVER", 1.5)
+        show_effect("GAME OVER", 1500)
 
     play_game_over()
 
     for _ in range(3):
         pixels.fill((255, 0, 0))
         pixels.show()
-        wait_with_sound(0.2)
+        wait_with_sound(200)
         pixels.fill((0, 0, 0))
         pixels.show()
-        wait_with_sound(0.2)
+        wait_with_sound(200)
 
-    strip_state = [None] * NUM_LEDS
-    shots = []
-
-    score = 0
-    lives = 3
-    level = 1
-    blocks_cleared_total = 0
-    next_level_blocks = speedup_every
-    step_time = 1.5
-    last_step = time.monotonic()
+    reset_game_state()
     game_state = "GAME_OVER"
-
-    weapon_slow_until = 0.0
-    weapon_mono_until = 0.0
-    weapon_mono_color = None
-    weapon_rocket_charges = 0
-
-    draw_strip()
     update_display()
 
 
 def start_new_game():
     """Spielzustand für einen neuen Run initialisieren."""
-    global strip_state, shots, score, last_score, lives, level, step_time, last_step, last_shot_step, game_state
-    global blocks_cleared_total, next_level_blocks
-    global weapon_slow_until, weapon_mono_until, weapon_mono_color, weapon_rocket_charges
+    global last_score, game_state
 
-    strip_state = [None] * NUM_LEDS
-    shots = []
-    score = 0
+    reset_game_state()
     last_score = 0
-    lives = 3
-    level = 1
-    blocks_cleared_total = 0
-    next_level_blocks = speedup_every
-    step_time = 1.5
-    last_step = time.monotonic()
-    last_shot_step = time.monotonic()
     game_state = "RUNNING"
 
-    weapon_slow_until = 0.0
-    weapon_mono_until = 0.0
-    weapon_mono_color = None
-    weapon_rocket_charges = 0
-
-    draw_strip()
     update_display()
-    show_effect("READY!", 0.7)
+    show_effect("READY!", 700)
     play_start_new_game()
 
 
@@ -756,44 +714,48 @@ update_display()
 # =========================================
 
 while True:
-    now = time.monotonic()
+    now = ticks_ms()
 
     # Sound-Sequenzen non-blocking updaten
     sound_update(now)
 
-    # Effekttext automatisch ausblenden
-    if effect_text and now > effect_timer:
+    # Abgelaufene Timer zurücksetzen (verhindert Fehler beim Tick-Überlauf)
+    if effect_text and not timer_active(effect_until, now):
         effect_text = None
+        effect_until = None
         update_display()
+    if weapon_slow_until is not None and not timer_active(weapon_slow_until, now):
+        weapon_slow_until = None
+    if weapon_mono_until is not None and not timer_active(weapon_mono_until, now):
+        weapon_mono_until = None
+        weapon_mono_color = None
 
     # === Schüsse: schneller Takt ===
-    if game_state == "RUNNING" and now - last_shot_step >= shot_step_time:
+    if game_state == "RUNNING" and ticks_diff(now, last_shot_step) >= SHOT_STEP_MS:
         last_shot_step = now
         update_shots_and_collisions()
-        draw_strip()
 
     # === Blöcke: langsamerer Takt (mit Slow-Powerup) ===
-    current_step_time = step_time
-    if now < weapon_slow_until:
-        current_step_time = step_time * 1.5  # 50% langsamer
+    current_step_ms = step_ms
+    if weapon_slow_until is not None:
+        current_step_ms = step_ms * 3 // 2  # 50% langsamer
 
-    if game_state == "RUNNING" and now - last_step >= current_step_time:
+    if game_state == "RUNNING" and ticks_diff(now, last_step) >= current_step_ms:
         last_step = now
-        shift_down()
+        shift_down(now)
+        needs_redraw = True
 
         if strip_state[0] is not None:
             game_over("Block hat den Boden erreicht")
             continue
 
-        draw_strip()
-
-    # Button-Handling (Flankenerkennung)
+    # Button-Handling (Flankenerkennung mit Entprellung)
     pressed_index = None
     for idx, btn in enumerate(buttons):
         current = btn.value  # True = nicht gedrückt, False = gedrückt
         if current == prev_button_state[idx]:
             continue
-        if now - last_button_change[idx] < DEBOUNCE_TIME:
+        if ticks_diff(now, last_button_change[idx]) < DEBOUNCE_MS:
             continue  # Prellen ignorieren
         last_button_change[idx] = now
         if not current:
@@ -805,12 +767,16 @@ while True:
             start_new_game()
         elif game_state == "RUNNING":
             color_idx = pressed_index
-            now = time.monotonic()
-            if now < weapon_mono_until and weapon_mono_color is not None:
+            if mono_active(now):
                 color_idx = weapon_mono_color
-            shots.append((color_idx, 0))
+            shots.append([color_idx, 0])
             play_shot()
-            print("Schuss! Farbe:", color_idx, "Shots:", shots)
-            draw_strip()
+            needs_redraw = True
 
-    time.sleep(0.005)
+    # === LED-Streifen: fester Bild-Takt, nur wenn sich etwas geändert hat ===
+    if needs_redraw and ticks_diff(now, last_frame) >= FRAME_MS:
+        last_frame = now
+        needs_redraw = False
+        render_strip()
+
+    time.sleep(0.002)
